@@ -6,10 +6,11 @@ import type {
   EventContext,
   EventPattern,
   Listener,
+  ListenerOptions,
   Middleware,
   MiddlewareOptions,
   Observer,
-  SubscriptionOptions,
+  ObserverOptions,
   Unsubscribe,
   WaitForOptions,
 } from './types.js';
@@ -50,19 +51,19 @@ export class EventScope<E extends object> {
   on<K extends keyof E>(
     type: K,
     listener: Listener<E, NoInfer<K>>,
-    options?: SubscriptionOptions,
+    options?: ListenerOptions<E, NoInfer<K>>,
   ): Unsubscribe {
     return this.bus.on(type, listener, this.bind(options));
   }
 
-  onAny(observer: Observer<E>, options?: SubscriptionOptions): Unsubscribe {
+  onAny(observer: Observer<E>, options?: ObserverOptions<E>): Unsubscribe {
     return this.bus.onAny(observer, this.bind(options));
   }
 
   once<K extends keyof E>(
     type: K,
     listener: Listener<E, NoInfer<K>>,
-    options?: Omit<SubscriptionOptions, 'once'>,
+    options?: Omit<ListenerOptions<E, NoInfer<K>>, 'once'>,
   ): Unsubscribe {
     return this.on(type, listener, { ...options, once: true });
   }
@@ -70,7 +71,7 @@ export class EventScope<E extends object> {
   onPattern(
     pattern: EventPattern,
     observer: Observer<E>,
-    options?: SubscriptionOptions,
+    options?: ObserverOptions<E>,
   ): Unsubscribe {
     return this.bus.onPattern(pattern, observer, this.bind(options));
   }

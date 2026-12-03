@@ -82,10 +82,19 @@ All subscription methods return an unsubscribe function. Registering the same fu
 | ------------------- | ------- | -------------------------------------------------------------------------------------------------- |
 | `priority`          | `0`     | Higher runs first; equal values follow registration order across exact, pattern, and any listeners |
 | `once`              | `false` | Unsubscribe before the first invocation, including replay and nested dispatch                      |
+| `filter`            | —       | Invoke the listener only when the synchronous predicate accepts the event                          |
 | `signal`            | —       | Unsubscribe on abort; an already-aborted signal registers nothing                                  |
 | `replay`            | `false` | Synchronously deliver matching retained events during registration                                 |
 
 `once()` always sets `once: true`. Priorities must be finite numbers.
+
+```ts
+scope.on('forum:post-changed', applyPostPatch, {
+  filter: ({ postId }) => postId === currentPostId,
+});
+```
+
+Filters receive the same arguments as their listeners and run in delivery order for synchronous dispatch, asynchronous dispatch, and replay. A rejected event leaves a `once` subscription available for a later match. `listenerCount()` counts registrations independently of their filters. Filter failures follow the listener or replay error policy. The listener is skipped and `delivered` counts only handler invocations.
 
 ### Patterns
 
@@ -184,7 +193,14 @@ bus.clearRetained('ready');
 bus.clearRetained(); // all keys
 ```
 
-Retention stores the latest event per key, replacing its previous value. Events are retained when middleware reaches the listener stage, before listeners run, even if a listener later fails. Emissions blocked by middleware are not retained. Ordinary emissions without `retain: true` leave any previous retained value unchanged.
+Retention stores the latest event per key, replacing its previous value. Events are retained when middleware reaches the listener stage, before listeners run. With `retain: true`, the value is kept even if a listener later fails. Emissions blocked by middleware are not retained. Omitting `retain` or setting it to `false` leaves any previous retained value unchanged.
+
+Use `retain: 'until-delivered'` for a pending event such as a navigation selection. The retained value is removed just before the first matching listener, observer, or `waitFor` invocation, whether live or during replay. If all filters skip the event or there are no listeners, the value remains available for replay. Delivery to other listeners in the current emission proceeds normally. Consumption affects only the retained value for that emission.
+
+```ts
+bus.emit('forum:board-selected', board, { retain: 'until-delivered' });
+scope.on('forum:board-selected', selectBoard, { replay: true });
+```
 
 Late listeners only replay when explicitly requested. Replay invokes only the new subscriber, bypassing middleware and other listeners. Matching keys replay in order of their last retained update, oldest first. `once` with replay receives the first matching retained value and unsubscribes. If replay throws an unhandled error, the new subscription is removed before the registration call throws.
 

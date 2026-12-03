@@ -207,6 +207,72 @@ describe('pattern matching', () => {
   });
 });
 
+describe('subscription filters', () => {
+  it('filters across subscription kinds and only consumes once when the filter accepts', async () => {
+    const bus = makeBus();
+    const scope = bus.scope();
+    const exact = vi.fn<() => void>();
+    const pattern = vi.fn<() => void>();
+    const any = vi.fn<() => void>();
+    scope.once('user:login', exact, { filter: ({ id }) => id === 'Ada' });
+    scope.onPattern('user:.*', pattern, { filter: (event) => event.type === 'user:logout' });
+    scope.onAny(any, { filter: (event) => event.type === 'count' && event.payload > 0 });
+
+    expect(bus.emit('user:login', { id: 'Grace' }).delivered).toBe(0);
+    expect((await bus.emitAsync('user:login', { id: 'Ada' })).delivered).toBe(1);
+    expect(bus.emit('user:login', { id: 'Ada' }).delivered).toBe(0);
+    expect(bus.emit('user:logout', 'Ada').delivered).toBe(1);
+    expect(bus.emit('count', 1).delivered).toBe(1);
+    expect([exact.mock.calls.length, pattern.mock.calls.length, any.mock.calls.length]).toEqual([
+      1, 1, 1,
+    ]);
+    scope.dispose();
+    expect(bus.listenerCount()).toBe(0);
+  });
+
+  it('checks once subscriptions again after a reentrant filter', () => {
+    const bus = makeBus();
+    const listener = vi.fn<() => void>();
+    bus.once('count', listener, {
+      filter: (value) => {
+        if (value === 1) {
+          bus.emit('count', 2);
+        }
+        return true;
+      },
+    });
+    expect(bus.emit('count', 1).delivered).toBe(0);
+    expect(listener).toHaveBeenCalledExactlyOnceWith(2, expect.objectContaining({ payload: 2 }));
+  });
+
+  it('reports failed filters without counting them as listener invocations', () => {
+    const onError = vi.fn<() => void>();
+    const bus = createEventBus<Events>({ onError });
+    const error = new Error('filter failed');
+    const listener = vi.fn<() => void>();
+    bus.on('count', listener, {
+      filter: () => {
+        throw error;
+      },
+      priority: 1,
+    });
+    const next = vi.fn<() => void>();
+    bus.on('count', next);
+    const result = bus.emit('count', 1, { retain: true });
+    expect(result.delivered).toBe(1);
+    expect(result.errors).toEqual([{ error, event: result.event, phase: 'listener' }]);
+    expect(next).toHaveBeenCalledOnce();
+    bus.on('count', listener, {
+      filter: () => {
+        throw error;
+      },
+      replay: true,
+    });
+    expect(onError).toHaveBeenLastCalledWith(expect.objectContaining({ error, phase: 'replay' }));
+    expect(listener).not.toHaveBeenCalled();
+  });
+});
+
 describe('middleware', () => {
   it('runs sync middleware as an onion with optional pattern filtering', () => {
     const bus = makeBus();
@@ -462,6 +528,105 @@ describe('asynchronous dispatch and failures', () => {
 });
 
 describe('retention and replay', () => {
+  it('replays a pending event once, skipping filters that reject it', async () => {
+    const bus = makeBus();
+    const listener = vi.fn<() => void>();
+    const emitted = bus.emit('count', 1, { retain: 'until-delivered' });
+    const filteredWait = bus.waitFor('count', { filter: (value) => value === 2, replay: true });
+    const replay = await bus.waitFor('count', { replay: true });
+    expect(replay).toMatchObject({ id: emitted.event.id, payload: 1, replayed: true });
+    bus.on('count', listener, { replay: true });
+    expect(listener).not.toHaveBeenCalled();
+    bus.emit('count', 2);
+    await expect(filteredWait).resolves.toMatchObject({ payload: 2, replayed: false });
+  });
+
+  it('forgets a pending event before the first live handler and still delivers to others', async () => {
+    const bus = makeBus();
+    const first = vi.fn<() => void>();
+    const later = vi.fn<() => void>();
+    const after = vi.fn<() => void>();
+    bus.on('count', async () => {
+      bus.once('count', after, { replay: true });
+      await Promise.resolve();
+      first();
+    });
+    bus.on('count', later);
+    expect((await bus.emitAsync('count', 1, { retain: 'until-delivered' })).delivered).toBe(2);
+    expect(first).toHaveBeenCalledOnce();
+    expect(later).toHaveBeenCalledOnce();
+    expect(after).not.toHaveBeenCalled();
+  });
+
+  it('keeps a replacement from a reentrant filter available for replay', () => {
+    const bus = makeBus();
+    bus.once('count', vi.fn<() => void>(), {
+      filter: (value) => {
+        if (value === 1) {
+          bus.emit('count', 2, { retain: 'until-delivered' });
+          return true;
+        }
+        return false;
+      },
+    });
+    expect(bus.emit('count', 1, { retain: 'until-delivered' }).delivered).toBe(1);
+    const listener = vi.fn<() => void>();
+    bus.once('count', listener, { replay: true });
+    expect(listener).toHaveBeenCalledExactlyOnceWith(
+      2,
+      expect.objectContaining({ replayed: true }),
+    );
+  });
+
+  it('skips a pending replay if a reentrant subscription already consumed it', () => {
+    const bus = makeBus();
+    bus.emit('count', 1, { retain: 'until-delivered' });
+    const nested = vi.fn<() => void>();
+    const outer = vi.fn<() => void>();
+    bus.on('count', outer, {
+      filter: () => {
+        bus.once('count', nested, { replay: true });
+        return true;
+      },
+      replay: true,
+    });
+    expect(nested).toHaveBeenCalledOnce();
+    expect(outer).not.toHaveBeenCalled();
+  });
+
+  it('skips a pending value consumed while replaying an earlier retained event', () => {
+    const bus = makeBus();
+    bus.emit('ready', undefined, { retain: true });
+    bus.emit('count', 1, { retain: 'until-delivered' });
+    const replayed: (keyof Events)[] = [];
+    bus.onAny(
+      (event) => {
+        replayed.push(event.type);
+        if (event.type === 'ready') {
+          bus.once('count', () => {}, { replay: true });
+        }
+      },
+      { replay: true },
+    );
+    expect(replayed).toEqual(['ready']);
+  });
+
+  it('keeps the pending value if a wait is cancelled during its replay filter', async () => {
+    const bus = makeBus();
+    const scope = bus.scope();
+    bus.emit('count', 1, { retain: 'until-delivered' });
+    const pending = scope.waitFor('count', {
+      filter: () => {
+        scope.dispose();
+        return true;
+      },
+      replay: true,
+    });
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(bus.listenerCount()).toBe(0);
+    await expect(bus.waitFor('count', { replay: true })).resolves.toMatchObject({ payload: 1 });
+  });
+
   it('retains only the latest payload and replays only when opted in', () => {
     const bus = makeBus();
     const first = bus.emit('count', 1, { meta: { request: 'a' }, retain: true });
@@ -764,6 +929,20 @@ it('preserves inference and rejects invalid public API calls at compile time', (
       expectTypeOf(payload).toEqualTypeOf<number>();
       expectTypeOf(event.type).toEqualTypeOf<'count'>();
     });
+    scope.once('user:login', () => {}, {
+      filter: (payload, event) => {
+        expectTypeOf(event.type).toEqualTypeOf<'user:login'>();
+        return payload.id === 'Ada';
+      },
+    });
+    bus.onAny(() => {}, {
+      filter: (event) => {
+        if (event.type === 'count') {
+          expectTypeOf(event.payload).toEqualTypeOf<number>();
+        }
+        return true;
+      },
+    });
     bus.onAny((event) => {
       if (event.type === 'user:login') {
         expectTypeOf(event.payload).toEqualTypeOf<{ id: string }>();
@@ -797,6 +976,8 @@ it('preserves inference and rejects invalid public API calls at compile time', (
     });
     // @ts-expect-error filter must accept the actual payload
     bus.waitFor('count', { filter: (value: string) => value.length > 1 });
+    // @ts-expect-error subscription filter cannot change key inference
+    bus.once('count', () => {}, { filter: (value: string) => value.length > 1 });
     // @ts-expect-error scoped subscriptions retain payload constraints
     scope.on('count', (value: string) => {
       console.log(value);

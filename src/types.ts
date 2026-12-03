@@ -23,8 +23,8 @@ export type EmitArgs<E extends object> = {
 
 export interface EmitOptions {
   readonly meta?: Readonly<Record<string, unknown>>;
-  /** Retain the latest event reaching the listener stage, even if a listener fails. */
-  readonly retain?: boolean;
+  /** Retain at the listener stage. 'until-delivered' forgets the event when a listener starts. */
+  readonly retain?: 'until-delivered' | boolean;
 }
 
 export interface EventBusOptions<E extends object> {
@@ -68,6 +68,11 @@ export type Listener<E extends object, K extends keyof E> = (
   event: EventContext<E, K>,
 ) => MaybePromise<void>;
 
+export interface ListenerOptions<E extends object, K extends keyof E> extends SubscriptionOptions {
+  /** Synchronously decide whether to invoke the listener. */
+  readonly filter?: (payload: E[K], event: EventContext<E, K>) => boolean;
+}
+
 export type MaybePromise<T> = PromiseLike<T> | T;
 
 export type Middleware<E extends object> = (event: EventContext<E>, next: () => void) => void;
@@ -78,6 +83,11 @@ export interface MiddlewareOptions {
 }
 
 export type Observer<E extends object> = (event: EventContext<E>) => MaybePromise<void>;
+
+export interface ObserverOptions<E extends object> extends SubscriptionOptions {
+  /** Synchronously decide whether to invoke the observer. */
+  readonly filter?: (event: EventContext<E>) => boolean;
+}
 
 export interface SubscriptionOptions {
   readonly once?: boolean;
@@ -92,7 +102,7 @@ export interface SubscriptionOptions {
 export type Unsubscribe = () => void;
 
 export interface WaitForOptions<E extends object, K extends keyof E> {
-  readonly filter?: (payload: E[K], event: EventContext<E, K>) => boolean;
+  readonly filter?: ListenerOptions<E, K>['filter'];
   readonly replay?: boolean;
   readonly signal?: AbortSignal;
   readonly timeout?: number;

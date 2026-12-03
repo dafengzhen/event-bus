@@ -5,15 +5,18 @@ import type {
   DispatchFailure,
   DispatchResult,
   EmitArgs,
+  EmitOptions,
   EventBusOptions,
   EventBusPlatform,
   EventContext,
   EventMap,
   EventPattern,
   Listener,
+  ListenerOptions,
   Middleware,
   MiddlewareOptions,
   Observer,
+  ObserverOptions,
   SubscriptionOptions,
   Unsubscribe,
   WaitForOptions,
@@ -30,12 +33,14 @@ interface Dispatch<E extends object> {
   readonly generation: number;
   readonly listeners: ListenerEntry<E>[];
   readonly middleware: MiddlewareEntry<E>[];
+  pending?: RetainedEvent<E>;
 }
 
 interface ListenerEntry<E extends object> {
   active: boolean;
+  readonly filter?: ObserverOptions<E>['filter'];
   readonly handler: Observer<E>;
-  readonly matches: (type: keyof E) => boolean;
+  readonly matches?: (type: keyof E) => boolean;
   off: Unsubscribe;
   readonly once: boolean;
   readonly order: number;
@@ -48,6 +53,11 @@ interface MiddlewareEntry<E extends object> {
   readonly handler: AsyncMiddleware<E> | Middleware<E>;
   readonly matches: (type: keyof E) => boolean;
   off: Unsubscribe;
+}
+
+interface RetainedEvent<E extends object> {
+  readonly event: EventContext<E>;
+  readonly untilDelivered: boolean;
 }
 
 /** Explicit subscriptions, deterministic delivery, and instance-owned lifecycle. */
@@ -63,7 +73,7 @@ export class EventBus<E extends object = EventMap> {
   private readonly observers = new Set<ListenerEntry<E>>();
   private readonly options: EventBusOptions<E>;
   private readonly platform: EventBusPlatform;
-  private readonly retained = new Map<keyof E, EventContext<E>>();
+  private readonly retained = new Map<keyof E, RetainedEvent<E>>();
   private sequence = 0;
 
   private readonly waits = new Set<(reason: unknown) => void>();
@@ -121,14 +131,12 @@ export class EventBus<E extends object = EventMap> {
       throw new TypeError('Async middleware registered for this event: use emitAsync().');
     }
     this.runSync(state, 0, () => {
-      this.retain(state.event, args[2]?.retain);
+      state.pending = this.retain(state.event, args[2]?.retain);
       for (const entry of state.listeners) {
         if (this.halted(state)) {
           break;
         }
-        if (entry.active) {
-          this.invokeSync(entry, state, 'listener');
-        }
+        this.invokeSync(entry, state, 'listener');
       }
     });
     return this.finish(state);
@@ -143,18 +151,14 @@ export class EventBus<E extends object = EventMap> {
       }
       const entry = state.middleware[index];
       if (!entry) {
-        this.retain(state.event, args[2]?.retain);
+        state.pending = this.retain(state.event, args[2]?.retain);
         for (const listener of state.listeners) {
           if (this.halted(state)) {
             break;
           }
-          if (!listener.active) {
+          if (!this.startListener(listener, state, 'listener')) {
             continue;
           }
-          if (listener.once) {
-            listener.off();
-          }
-          state.delivered += 1;
           try {
             await listener.handler(state.event);
           } catch (error) {
@@ -194,7 +198,7 @@ export class EventBus<E extends object = EventMap> {
     if (type !== undefined) {
       return (
         (this.exact.get(type)?.size ?? 0) +
-        [...this.observers].filter((entry) => entry.matches(type)).length
+        [...this.observers].filter((entry) => !entry.matches || entry.matches(type)).length
       );
     }
     return [...this.exact.values()].reduce(
@@ -206,37 +210,29 @@ export class EventBus<E extends object = EventMap> {
   on<K extends keyof E>(
     type: K,
     listener: Listener<E, NoInfer<K>>,
-    options?: SubscriptionOptions,
+    options?: ListenerOptions<E, NoInfer<K>>,
   ): Unsubscribe {
     this.assertActive();
-    let entries = this.exact.get(type);
-    if (!entries) {
-      entries = new Set();
-      this.exact.set(type, entries);
-    }
-    const bucket = entries;
+    const filter = options?.filter;
     return this.subscribe(
-      bucket,
       (event) => listener(event.payload as E[K], event as EventContext<E, K>),
-      (key) => key === type,
       options,
-      () => {
-        if (bucket.size === 0 && this.exact.get(type) === bucket) {
-          this.exact.delete(type);
-        }
+      {
+        filter: filter && ((event) => filter(event.payload as E[K], event as EventContext<E, K>)),
+        type,
       },
     );
   }
 
-  onAny(observer: Observer<E>, options?: SubscriptionOptions): Unsubscribe {
+  onAny(observer: Observer<E>, options?: ObserverOptions<E>): Unsubscribe {
     this.assertActive();
-    return this.subscribe(this.observers, observer, () => true, options);
+    return this.subscribe(observer, options, { filter: options?.filter });
   }
 
   once<K extends keyof E>(
     type: K,
     listener: Listener<E, NoInfer<K>>,
-    options?: Omit<SubscriptionOptions, 'once'>,
+    options?: Omit<ListenerOptions<E, NoInfer<K>>, 'once'>,
   ): Unsubscribe {
     return this.on(type, listener, { ...options, once: true });
   }
@@ -244,10 +240,13 @@ export class EventBus<E extends object = EventMap> {
   onPattern(
     pattern: EventPattern,
     observer: Observer<E>,
-    options?: SubscriptionOptions,
+    options?: ObserverOptions<E>,
   ): Unsubscribe {
     this.assertActive();
-    return this.subscribe(this.observers, observer, compilePattern(pattern), options);
+    return this.subscribe(observer, options, {
+      filter: options?.filter,
+      matches: compilePattern(pattern),
+    });
   }
 
   scope(): EventScope<E> {
@@ -282,6 +281,7 @@ export class EventBus<E extends object = EventMap> {
       let timer: unknown;
       let hasTimer = false;
       let settled = false;
+      const filter = options.filter;
       const cleanup = () => {
         settled = true;
         off();
@@ -311,17 +311,32 @@ export class EventBus<E extends object = EventMap> {
         }
         off = this.on(
           type,
-          (payload, event) => {
-            try {
-              if (!options.filter || options.filter(payload, event)) {
-                cleanup();
-                resolve(event);
-              }
-            } catch (error) {
-              fail(error);
-            }
+          (_, event) => {
+            cleanup();
+            resolve(event);
           },
-          { replay: options.replay },
+          {
+            filter:
+              filter &&
+              ((payload, event) => {
+                if (settled) {
+                  return false;
+                }
+                try {
+                  const matches = callSync(
+                    filter,
+                    [payload, event],
+                    'Event filters must be synchronous.',
+                  );
+                  return matches && !settled;
+                } catch (error) {
+                  fail(error);
+                  return false;
+                }
+              }),
+            once: true,
+            replay: options.replay,
+          },
         );
         // Replay can settle synchronously before on() returns its unsubscribe handle.
         if (settled) {
@@ -423,10 +438,9 @@ export class EventBus<E extends object = EventMap> {
     state: Dispatch<E>,
     phase: 'listener' | 'replay',
   ): void {
-    if (entry.once) {
-      entry.off();
+    if (!this.startListener(entry, state, phase)) {
+      return;
     }
-    state.delivered += 1;
     try {
       callSync(entry.handler, [state.event]);
     } catch (error) {
@@ -444,10 +458,21 @@ export class EventBus<E extends object = EventMap> {
       Date.now(),
       Object.freeze({ ...options?.meta }),
     );
-    const listeners = [...(this.exact.get(type) ?? []), ...this.observers].filter((entry) =>
-      entry.matches(type),
-    );
-    listeners.sort((a, b) => b.priority - a.priority || a.order - b.order);
+    const listeners = [...(this.exact.get(type) ?? [])];
+    const exactCount = listeners.length;
+    // Snapshot observers before invoking custom matchers.
+    // oxlint-disable-next-line unicorn/no-useless-spread
+    for (const entry of [...this.observers]) {
+      if (!entry.matches || entry.matches(type)) {
+        listeners.push(entry);
+      }
+    }
+    if (
+      listeners.length > 1 &&
+      (listeners.length !== exactCount || listeners.some((entry) => entry.priority !== 0))
+    ) {
+      listeners.sort((a, b) => b.priority - a.priority || a.order - b.order);
+    }
     return {
       delivered: 0,
       errors: [],
@@ -458,16 +483,21 @@ export class EventBus<E extends object = EventMap> {
     };
   }
 
-  private retain(event: EventContext<E>, enabled?: boolean): void {
+  private retain(
+    event: EventContext<E>,
+    mode: EmitOptions['retain'],
+  ): RetainedEvent<E> | undefined {
     const limit = this.options.retainedLimit!;
-    if (!enabled || limit === 0) {
+    if (!mode || limit === 0) {
       return;
     }
+    const saved = { event, untilDelivered: mode === 'until-delivered' };
     this.retained.delete(event.type);
-    this.retained.set(event.type, event);
+    this.retained.set(event.type, saved);
     if (this.retained.size > limit) {
       this.retained.delete(this.retained.keys().next().value!);
     }
+    return saved.untilDelivered ? saved : undefined;
   }
 
   private runSync(state: Dispatch<E>, index: number, deliver: Unsubscribe): void {
@@ -503,21 +533,61 @@ export class EventBus<E extends object = EventMap> {
     }
   }
 
+  private startListener(
+    entry: ListenerEntry<E>,
+    state: Dispatch<E>,
+    phase: 'listener' | 'replay',
+  ): boolean {
+    if (!entry.active) {
+      return false;
+    }
+    if (entry.filter) {
+      try {
+        if (!callSync(entry.filter, [state.event], 'Event filters must be synchronous.')) {
+          return false;
+        }
+      } catch (error) {
+        this.failure(state, error, phase);
+        return false;
+      }
+      if (!entry.active || this.halted(state)) {
+        return false;
+      }
+    }
+    if (state.pending) {
+      // Reentrant or concurrent delivery may have consumed or replaced this value.
+      if (this.retained.get(state.event.type) === state.pending) {
+        this.retained.delete(state.event.type);
+      } else if (phase === 'replay') {
+        return false;
+      }
+      state.pending = undefined;
+    }
+    if (entry.once) {
+      entry.off();
+    }
+    state.delivered += 1;
+    return true;
+  }
+
   private subscribe(
-    entries: Set<ListenerEntry<E>>,
     handler: Observer<E>,
-    matches: (type: keyof E) => boolean,
     options: SubscriptionOptions = {},
-    onRemove?: Unsubscribe,
+    { filter, matches, type }: { type?: keyof E } & Pick<ListenerEntry<E>, 'filter' | 'matches'>,
   ): Unsubscribe {
     const priority = options.priority ?? 0;
     if (!Number.isFinite(priority)) {
-      onRemove?.();
       throw new RangeError('priority must be finite.');
+    }
+    const entries =
+      type === undefined ? this.observers : (this.exact.get(type) ?? new Set<ListenerEntry<E>>());
+    if (type !== undefined) {
+      this.exact.set(type, entries);
     }
     let detach: Unsubscribe = () => {};
     const entry: ListenerEntry<E> = {
       active: true,
+      filter,
       handler,
       matches,
       off: () => {
@@ -525,7 +595,9 @@ export class EventBus<E extends object = EventMap> {
           entry.active = false;
           entries.delete(entry);
           detach();
-          onRemove?.();
+          if (type !== undefined && entries.size === 0 && this.exact.get(type) === entries) {
+            this.exact.delete(type);
+          }
         }
       },
       once: options.once ?? false,
@@ -536,30 +608,31 @@ export class EventBus<E extends object = EventMap> {
     detach = onAbort(options, entry.off);
     if (entry.active && options.replay) {
       try {
-        // Snapshot: replay callbacks can mutate retained data or emit recursively.
-        // oxlint-disable-next-line unicorn/no-useless-spread
-        for (const saved of [...this.retained.values()]) {
+        // Broad subscriptions need a snapshot because replay callbacks can change retained data.
+        const savedEvents =
+          type === undefined ? Array.from(this.retained.values()) : [this.retained.get(type)];
+        for (const saved of savedEvents) {
           if (!entry.active || this.disposed) {
             break;
           }
-          if (matches(saved.type)) {
-            const event = this.context(
-              saved.type,
-              saved.payload,
-              saved.id,
-              saved.timestamp,
-              saved.meta,
-              true,
-            );
-            const state: Dispatch<E> = {
-              delivered: 0,
-              errors: [],
-              event,
-              generation: this.generation,
-              listeners: [],
-              middleware: [],
-            };
-            this.invokeSync(entry, state, 'replay');
+          if (!saved || (matches && !matches(saved.event.type))) {
+            continue;
+          }
+          const { id, meta, payload, timestamp, type: savedType } = saved.event;
+          if (saved.untilDelivered && this.retained.get(savedType) !== saved) {
+            continue;
+          }
+          const state: Dispatch<E> = {
+            delivered: 0,
+            errors: [],
+            event: this.context(savedType, payload, id, timestamp, meta, true),
+            generation: this.generation,
+            listeners: [],
+            middleware: [],
+            pending: saved.untilDelivered ? saved : undefined,
+          };
+          this.invokeSync(entry, state, 'replay');
+          if (state.errors.length > 0) {
             this.finish(state);
           }
         }
@@ -578,17 +651,18 @@ export function createEventBus<E extends object = EventMap>(
   return new EventBus<E>(options);
 }
 
-/** Observe rejected promises even when an async handler is mistakenly used in emit(). */
-function callSync<Args extends unknown[]>(
-  callback: (...args: Args) => unknown,
+/** Observe rejected promises when a callback that must be synchronous returns a promise. */
+function callSync<Args extends unknown[], Result>(
+  callback: (...args: Args) => Result,
   args: Args,
   message = 'Async handler encountered: use emitAsync() (or avoid async replay).',
-): void {
+): Result {
   const value = callback(...args);
   if (isThenable(value)) {
     void Promise.resolve(value).catch(() => {});
     throw new TypeError(message);
   }
+  return value;
 }
 
 function compilePattern(pattern: EventPattern): (type: PropertyKey) => boolean {
